@@ -30,19 +30,30 @@ id -nG
 ```
 
 - **No `renderD*` device appears.** Check that the kernel driver for the GPU is loaded. In a VM or container, check that the host exposes the GPU to the guest. You can run `./watermark.sh 1 sw` while hardware encoding is unavailable.
-- **A different render node appears.** Try `vainfo` with the listed path. If it reports H.264 encoding support, set `vaapi_device` in the Linux hardware branch of `watermark.sh` to that path.
+- **A different render node appears.** Try `vainfo` with the listed path. If it supports H.264 encoding, select it for the script with `export VAAPI_DEVICE=/dev/dri/renderD129`, substituting your device path.
 - **`renderD128` exists.** Check whether your account has read and write access. For example, if the device grants `rw` to the `render` group and `id -nG` omits it, run `sudo usermod -aG render "$(id -un)"`, log out and back in, then retry `vainfo`.
 
 ## macOS setup
 
-Install [Homebrew](https://brew.sh/) if needed, then install FFmpeg and check that it includes the VideoToolbox H.264 encoder.
+Install [Homebrew](https://brew.sh/) if needed. For `sw` or `hw`, install the standard FFmpeg build and check for the VideoToolbox H.264 encoder.
 
 ```sh
 brew install ffmpeg
 ffmpeg -hide_banner -encoders | grep h264_videotoolbox
 ```
 
-Software encoding is the default. On a Mac with hardware H.264 encoding, the script uses Apple's VideoToolbox when you select `hw`.
+Software encoding is the default. The `hw` mode blends on the CPU and encodes H.264 with VideoToolbox.
+
+For all three modes, install Homebrew's full FFmpeg build and MoltenVK, which runs Vulkan on Metal. Put the full build first on your shell's `PATH` and select the MoltenVK driver. [Homebrew ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full) · [Homebrew MoltenVK](https://formulae.brew.sh/formula/molten-vk)
+
+```sh
+brew install ffmpeg-full molten-vk
+export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"
+export VK_DRIVER_FILES="$(brew --prefix molten-vk)/etc/vulkan/icd.d/MoltenVK_icd.json"
+ffmpeg -hide_banner -filters | grep -w overlay_vulkan
+```
+
+With a video in `source/`, run `./watermark.sh 1 hwo`. The script checks the Vulkan overlay and the VideoToolbox hardware encoder together before starting the timed job.
 
 ## Windows setup
 
@@ -72,6 +83,27 @@ ffmpeg -hide_banner -encoders | Select-String h264_mf
 
 Hardware mode requires a compatible GPU and driver. If the hardware encoder is unavailable, run `.\watermark.ps1 1 sw`. The PowerShell script runs natively on Windows and measures memory directly.
 
+## GPU watermark overlay
+
+Use `hwo` (hardware overlay) to blend the PNG and encode H.264 on the GPU. The script selects an FFmpeg filter for the machine and checks it with a one-frame encode before starting the measured jobs. Video decoding runs on the CPU.
+
+| GPU | Overlay filter and encoder | Requirements |
+| --- | --- | --- |
+| AMD Radeon | `overlay_vaapi` + `h264_vaapi` | A VA-API driver with alpha blending and H.264 encoding. On Linux, use FFmpeg 6.0+. On Windows, use FFmpeg 7.0+ built with Win32 VA-API and a compatible VA-API driver. [VA-API on Windows](https://devblogs.microsoft.com/directx/video-acceleration-api-va-api-now-available-on-windows/) |
+| NVIDIA | `overlay_cuda` + `h264_nvenc` | Linux or Windows with FFmpeg 5.1+ built with both components, an NVENC-capable GPU, and its driver. |
+| Metal-capable Mac GPU | `overlay_vulkan` + `h264_videotoolbox` | MoltenVK, FFmpeg with the Vulkan overlay filter, and hardware H.264 encoding. After blending, FFmpeg downloads the frame and converts it to NV12 for VideoToolbox. |
+
+On a mixed-GPU Linux or Windows PC, `hwo` tries Radeon first, then NVIDIA. Linux also tries other accessible VA-API render nodes. To pin a Linux run to one VA-API device, set `VAAPI_DEVICE` to its render-node path. On macOS, `hwo` uses Vulkan device 0.
+
+On Linux or macOS, the first command encodes the full video once with hardware overlay. The second compares all three modes on the same one-minute clip.
+
+```sh
+./watermark.sh 1 hwo
+./watermark.sh fast
+```
+
+On Windows, use `.\watermark.ps1 1 hwo` for the single encode or `.\watermark.ps1 fast` for the comparison. A single run writes `output/concurrency-1-hwo/watermarked-job1.mp4`. The terminal and `results.log` show which filter and encoder were used.
+
 ## Benchmark encoding speed
 
 With an empty `source/` directory, use `setup` to download the sample. Run `fast` to benchmark the first minute or `test` to benchmark the full video.
@@ -82,12 +114,14 @@ With an empty `source/` directory, use `setup` to download the sample. Run `fast
 ./watermark.sh test
 ```
 
-Each benchmark runs software encoding at 1, 2, and 3 concurrent jobs, then repeats those job counts with hardware encoding. It prints a table after each configuration and repeats all six tables in the same order at the end. If a configuration fails, the benchmark marks it as failed, continues with the remaining runs, and exits with a nonzero status.
+`fast` runs nine configurations. It benchmarks `sw` at 1, 2, and 3 concurrent jobs, then repeats those counts for `hw` and then `hwo`. For the full video, `test` defaults to `sw` and `hw`. To choose modes for a full benchmark, list them in order, for example `./watermark.sh test hw hwo`.
+
+Both commands print each result as it finishes and repeat the results at the end. If a mode is unavailable or an encode fails, the benchmark marks the affected configurations as failed, continues through the remaining runs, and exits with a nonzero status.
 
 | Linux or macOS | Windows PowerShell | Input | Where to find results |
 | --- | --- | --- | --- |
 | `./watermark.sh fast` | `.\watermark.ps1 fast` | First minute of the video, or the whole video if shorter | Tables appear in the terminal. The temporary clip, encodes, and logs are removed on exit. |
-| `./watermark.sh test` | `.\watermark.ps1 test` | Full video | Tables appear in the terminal. Videos and logs for all six configurations are saved under `output/`. |
+| `./watermark.sh test` | `.\watermark.ps1 test` | Full video | Tables appear in the terminal. Videos and logs for each configuration are saved under `output/`. |
 
 Both commands select the first regular file matched by `source/*`, using the same rule as a single encode.
 
