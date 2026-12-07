@@ -1,15 +1,11 @@
 """Run one FFmpeg job and write its peak resident memory in MiB to stdout."""
 
-import os
 import resource
 import subprocess
 import sys
 
 
 def main():
-    # macOS can strip DYLD_* when launching system Python. Restore it for FFmpeg.
-    if sys.platform == "darwin" and "WATERMARK_VULKAN_DYLD_PATH" in os.environ:
-        os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = os.environ["WATERMARK_VULKAN_DYLD_PATH"]
     try:
         job = subprocess.run(["ffmpeg", *sys.argv[1:]], stdout=sys.stderr)
     except (FileNotFoundError, PermissionError) as error:

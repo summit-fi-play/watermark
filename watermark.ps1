@@ -6,9 +6,9 @@ $watermark = Join-Path $PSScriptRoot 'watermark.png'
 
 function Show-Usage {
     @'
-Usage: .\watermark.ps1 <positive-job-count> [sw|hw|hwo]
+Usage: .\watermark.ps1 <positive-job-count> [sw|hw]
        .\watermark.ps1 setup
-       .\watermark.ps1 test [mode ...]
+       .\watermark.ps1 test
        .\watermark.ps1 fast
        .\watermark.ps1 clean
        .\watermark.ps1 --help
@@ -16,11 +16,8 @@ Usage: .\watermark.ps1 <positive-job-count> [sw|hw|hwo]
 setup   Download the sample to source/output.mp4, or reuse an existing download.
 sw      Encode with libx264 (default). Each job processes the same source video.
 hw      Use the Windows Media Foundation H.264 hardware encoder.
-hwo     Composite and encode on a supported AMD Radeon or NVIDIA GPU.
 test    Run 1, 2, and 3 concurrent jobs in software, then in hardware.
-        Pass modes to benchmark them in order, e.g. test hw hwo.
-fast    Compare sw, hw, and hwo on the first minute at 1, 2, and 3 concurrent
-        jobs. Print all nine reports and remove temporary files.
+fast    Run the same benchmark on the first minute and remove temporary files.
 clean   Delete the contents of output/ except .gitkeep.
 '@
 }
@@ -89,109 +86,28 @@ function Get-DeviceLabel ([string]$mode) {
     return ('{0}: {1}' -f $label, $names)
 }
 
-function Find-HardwareOverlay {
-    try {
-        $adapters = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop |
-            Where-Object { -not $_.ConfigManagerErrorCode })
-    } catch {
-        throw "hwo could not query Windows video controllers: $($_.Exception.Message)"
-    }
-    $radeon = @($adapters | Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_1002&' })
-    $nvidia = @($adapters | Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_10DE&' })
-    if (-not ($radeon.Count + $nvidia.Count)) {
-        throw 'hwo requires an enabled AMD Radeon or NVIDIA PCI graphics adapter.'
-    }
-
-    $logo = '[1:v]format=rgba,pad=ceil(iw/2)*2:ceil(ih/2)*2:0:0:color=black@0'
-    $errors = @()
-    foreach ($api in 'vaapi', 'cuda') {
-        if ($api -eq 'vaapi') {
-            if (-not $radeon.Count) { continue }
-            $remainingRadeons = $radeon.Count
-            $filter = "[0:v]format=nv12,hwupload[main];$logo,format=gbrap,premultiply=inplace=1,format=bgra,hwupload[logo];"
-            $encoder = @('-c:v', 'h264_vaapi', '-rc_mode', 'CQP', '-global_quality', '18')
-        } else {
-            if (-not $nvidia.Count) { continue }
-            $filter = "[0:v]format=yuv420p,hwupload[main];$logo,format=yuva420p,hwupload[logo];"
-            $encoder = @('-c:v', 'h264_nvenc', '-rc', 'constqp', '-qp', '18')
-        }
-        $overlay = "overlay_$api"
-        $filter += "[main][logo]${overlay}=x=W-w-20:y=H-h-20"
-        # Walk DXGI ordinals until FFmpeg reports no adapter. CIM uses a different order.
-        # CUDA uses its own NVIDIA-only device ordinals.
-        for ($index = 0; $api -eq 'vaapi' -or $index -lt $nvidia.Count; $index++) {
-            $deviceArgs = @('-init_hw_device', "${api}=gpu:$index", '-filter_hw_device', 'gpu')
-            $probeArgs = @('-hide_banner', '-loglevel', 'info', '-nostdin') + $deviceArgs +
-                @('-f', 'lavfi', '-i', 'color=s=320x240', '-f', 'lavfi', '-i', 'color=c=white@0.5:s=32x32,format=rgba',
-                  '-filter_complex', $filter, '-frames:v', '1') + $encoder + @('-f', 'null', '-')
-            # PowerShell 5.1 represents native stderr as errors when it is redirected.
-            $ErrorActionPreference = 'Continue'
-            $probe = (& $ffmpeg @probeArgs 2>&1 | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-            $code = $LASTEXITCODE
-            $ErrorActionPreference = 'Stop'
-            $detail = ($probe -split '\r?\n' | Select-Object -Last 3) -join ' '
-            if ($api -eq 'vaapi') {
-                if ($probe -notmatch 'Using device ([0-9a-f]{4}):[0-9a-f]{4} \((.+)\) - LUID') {
-                    $errors += "Could not find a working Radeon DXGI adapter for overlay_vaapi + h264_vaapi. Check the Win32 VA-API driver and FFmpeg build. $detail"
-                    break
-                }
-                if ($Matches[1] -ne '1002') { continue }
-                $model = $Matches[2]
-            } else {
-                $model = "NVIDIA CUDA device $index"
-                if ($nvidia.Count -eq 1 -and $nvidia[0].Name) { $model = $nvidia[0].Name }
-            }
-            if ($code -eq 0) {
-                return [pscustomobject]@{
-                    Label = "GPU: $model ($overlay + $($encoder[1]))"
-                    Description = "hwo: $model ($api device $index), $overlay + $($encoder[1])"
-                    DeviceArgs = $deviceArgs
-                    Filter = $filter
-                    Encoder = $encoder
-                }
-            }
-            $errors += "$model failed the $overlay + $($encoder[1]) probe. $detail"
-            if ($api -eq 'vaapi') {
-                $remainingRadeons--
-                if (-not $remainingRadeons) { break }
-            }
-        }
-    }
-    throw "No supported hardware overlay pipeline passed its FFmpeg test. $($errors -join ' ')"
-}
-
 function Invoke-Encode ([int]$count, [string]$mode, [string]$video, [string]$outputRoot) {
-    if ($mode -eq 'hwo' -and $overlayError) { throw $overlayError }
     $directory = Join-Path $outputRoot "concurrency-$count-$mode"
     [void][IO.Directory]::CreateDirectory($directory)
     $filter = '[0:v][1:v]overlay=x=W-w-20:y=H-h-20'
-    $deviceArgs = @()
     $encoder = @('-c:v', 'libx264', '-crf', '18')
     if ($mode -eq 'hw') {
         $filter += ',format=nv12'
         $encoder = @('-c:v', 'h264_mf', '-hw_encoding', '1', '-rate_control', 'quality', '-quality', '85')
-    } elseif ($mode -eq 'hwo') {
-        $deviceArgs = $hardwareOverlay.DeviceArgs
-        $filter = $hardwareOverlay.Filter
-        $encoder = $hardwareOverlay.Encoder
     }
 
-    $device = if ($mode -eq 'hwo') { $hardwareOverlay.Label } else { Get-DeviceLabel $mode }
+    $device = Get-DeviceLabel $mode
     $speeds = [ordered]@{ $device = 'Speed' }
     $memory = [ordered]@{ $device = 'memory (MiB)' }
     $jobs = [Collections.Generic.List[object]]::new()
     $results = [IO.StreamWriter]::new((Join-Path $directory 'results.log'), $false)
     $success = $true
     try {
-        if ($mode -eq 'hwo') {
-            Write-Host $hardwareOverlay.Description
-            $results.WriteLine($hardwareOverlay.Description)
-        }
         for ($i = 1; $i -le $count; $i++) {
             $file = Join-Path $directory "watermarked-job$i.mp4"
             $log = Join-Path $directory "encode-job$i.log"
             [IO.File]::WriteAllText($log, '')
-            $arguments = $deviceArgs + @('-y', '-nostdin', '-loglevel', 'error', '-progress', $log,
+            $arguments = @('-y', '-nostdin', '-loglevel', 'error', '-progress', $log,
                 '-i', $video, '-i', $watermark, '-filter_complex', $filter) + $encoder + @('-c:a', 'copy', $file)
             $start = [Diagnostics.ProcessStartInfo]::new()
             $start.FileName = $ffmpeg
@@ -256,10 +172,10 @@ function Invoke-Encode ([int]$count, [string]$mode, [string]$video, [string]$out
     }
 }
 
-function Invoke-Benchmark ([string]$video, [string]$outputRoot, [string[]]$modes) {
+function Invoke-Benchmark ([string]$video, [string]$outputRoot) {
     $reports = @()
     $success = $true
-    foreach ($mode in $modes) {
+    foreach ($mode in 'sw', 'hw') {
         foreach ($count in 1, 2, 3) {
             $title = "$mode encoding, concurrency $count"
             Write-Host "Running $title"
@@ -295,37 +211,19 @@ try {
         }
     }
     $benchmark = $command -in 'test', 'fast'
-    $validModes = 'sw', 'hw', 'hwo'
     $count = 0
-    if ($command -eq 'fast') {
+    $mode = if ($args.Count -eq 2) { $args[1] } else { 'sw' }
+    if ($benchmark) {
         if ($args.Count -ne 1) { Show-Usage; exit 2 }
-        $modes = $validModes
-    } elseif ($command -eq 'test') {
-        $modes = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { 'sw', 'hw' }
-        foreach ($selected in $modes) {
-            if ($selected -notin $validModes) { Show-Usage; exit 2 }
-        }
-    } else {
-        $mode = if ($args.Count -eq 2) { $args[1] } else { 'sw' }
-        if ($args.Count -gt 2 -or $command -notmatch '^[1-9][0-9]*$' -or
-            -not [int]::TryParse($command, [ref]$count) -or $mode -notin $validModes) {
-            Show-Usage; exit 2
-        }
+    } elseif ($args.Count -gt 2 -or $command -notmatch '^[1-9][0-9]*$' -or
+        -not [int]::TryParse($command, [ref]$count) -or $mode -notin 'sw', 'hw') {
+        Show-Usage; exit 2
     }
     $video = Get-ChildItem -LiteralPath $sourceDir -File -ErrorAction SilentlyContinue |
         Where-Object { -not $_.Name.StartsWith('.') } | Sort-Object Name | Select-Object -First 1
     if (-not $video) { throw 'Place an input video in source/ before running this script.' }
     if (-not [IO.File]::Exists($watermark)) { throw "Watermark image not found: $watermark" }
     $ffmpeg = (Get-Command ffmpeg -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    if (($benchmark -and $modes -contains 'hwo') -or (-not $benchmark -and $mode -eq 'hwo')) {
-        $overlayError = $null
-        try {
-            $hardwareOverlay = Find-HardwareOverlay
-        } catch {
-            $overlayError = $_.Exception.Message
-            if (-not $benchmark) { throw }
-        }
-    }
     Write-Host "Using source file: $($video.FullName)"
     if ($command -eq 'fast') {
         $temporary = Join-Path $sourceDir ('.watermark-fast.' + [guid]::NewGuid())
@@ -334,12 +232,12 @@ try {
             $clip = Join-Path $temporary 'clip.mkv'
             & $ffmpeg -nostdin -v error -i $video.FullName -t 60 -map '0:v:0' -map '0:a?' -c copy $clip
             if ($LASTEXITCODE -ne 0) { throw 'FFmpeg could not create the one-minute test clip.' }
-            Invoke-Benchmark $clip $temporary $modes
+            Invoke-Benchmark $clip $temporary
         } finally {
             Remove-OutputEntry (Get-Item -LiteralPath $temporary -Force)
         }
     } elseif ($benchmark) {
-        Invoke-Benchmark $video.FullName $outputDir $modes
+        Invoke-Benchmark $video.FullName $outputDir
     } else {
         $result = Invoke-Encode $count $mode $video.FullName $outputDir
         $result.Table
