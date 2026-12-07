@@ -41,7 +41,7 @@ With an empty `source/` directory, run these commands to download the sample and
 ./watermark.sh test
 ```
 
-Each benchmark runs six configurations. At each job count (1, 2, then 3), the script runs hardware encoding first and software encoding second. It prints a table after each configuration and repeats all six tables at the end. If a configuration fails, the benchmark marks it as failed, continues with the remaining runs, and exits with a nonzero status.
+Each benchmark runs software encoding at 1, 2, and 3 concurrent jobs, then repeats those job counts with hardware encoding. It prints a table after each configuration and repeats all six tables in the same order at the end. If a configuration fails, the benchmark marks it as failed, continues with the remaining runs, and exits with a nonzero status.
 
 | Command | Input | Where to find results |
 | --- | --- | --- |

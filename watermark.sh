@@ -21,7 +21,7 @@ Examples
   ./watermark.sh 1 hw
       Run one hardware encode using VideoToolbox on macOS or VA-API on Linux.
   ./watermark.sh test
-      Run hardware and software encoding at 1, 2, and 3 concurrent jobs.
+      Run software encoding at 1, 2, and 3 concurrent jobs, then repeat with hardware.
       Print each table as its run finishes and all six together at the end.
   ./watermark.sh fast
       Run the same tests on the first minute of the video selected from source/.
@@ -114,8 +114,8 @@ if [[ ${1-} == test ]]; then
   trap 'exit 130' INT
   reports=()
   status=0
-  for count in 1 2 3; do
-    for mode in hw sw; do
+  for mode in sw hw; do
+    for count in 1 2 3; do
       title="$mode encoding, concurrency $count"
       printf 'Running %s\n' "$title" >&2
       if table=$(WATERMARK_TEST_RUN=1 "$BASH" "$0" "$count" "$mode"); then
