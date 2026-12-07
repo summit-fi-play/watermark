@@ -14,10 +14,24 @@ For optional hardware encoding on a GPU supported by Mesa, install the VA-API dr
 
 ```sh
 sudo apt install vainfo mesa-va-drivers
+sudo usermod -aG render "$(id -un)"
 vainfo --display drm --device /dev/dri/renderD128
 ```
 
-Look for an H.264 profile with an encoding entry point such as `VAEntrypointEncSlice`. If the device is missing or your account cannot access it, you can still use software encoding.
+Look for an H.264 profile with an encoding entry point such as `VAEntrypointEncSlice`.
+
+### If `vainfo` fails to open the device
+
+On the Linux machine where you run FFmpeg, list the GPU devices and your current groups.
+
+```sh
+ls -l /dev/dri
+id -nG
+```
+
+- **No `renderD*` device appears.** Check that the kernel driver for the GPU is loaded. In a VM or container, check that the host exposes the GPU to the guest. You can run `./watermark.sh 1 sw` while hardware encoding is unavailable.
+- **A different render node appears.** Try `vainfo` with the listed path. If it reports H.264 encoding support, set `vaapi_device` in the Linux hardware branch of `watermark.sh` to that path.
+- **`renderD128` exists.** Check whether your account has read and write access. For example, if the device grants `rw` to the `render` group and `id -nG` omits it, run `sudo usermod -aG render "$(id -un)"`, log out and back in, then retry `vainfo`.
 
 ## macOS setup
 
